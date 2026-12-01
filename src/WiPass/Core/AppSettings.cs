@@ -81,29 +81,71 @@ namespace WiPass.Core
         }
 
         /// <summary>
-        /// Places to try, best guess first: places that know more of the visible access points come first,
-        /// then the most recently used. Places without a password are left out.
+        /// How strongly the visible access points point at this place: an exact address match counts a lot,
+        /// a "sibling" (same first 5 bytes — the same access point on another band or SSID slot) a little.
         /// </summary>
-        public List<Place> RankPlaces(ICollection<string> visibleBssids)
+        public static int Score(Place p, ICollection<string> visibleBssids)
+        {
+            if (p.Bssids == null || visibleBssids == null || p.Bssids.Count == 0) return 0;
+            int score = 0;
+            var prefixes = new HashSet<string>();
+            foreach (var b in p.Bssids) if (b.Length >= 14) prefixes.Add(b.Substring(0, 14));
+            foreach (var v in visibleBssids)
+            {
+                if (p.Bssids.Contains(v)) score += 100;
+                else if (v.Length >= 14 && prefixes.Contains(v.Substring(0, 14))) score += 10;
+            }
+            return score;
+        }
+
+        /// <summary>
+        /// Places to try, best guess first: places that know the visible access points come first, then the
+        /// most recently used. <paramref name="alreadyTriedId"/> is the place whose password Windows already has
+        /// saved: when we are not connected, Windows has just tried that password and it did not work, so
+        /// (unless the access points clearly say otherwise) that place goes last.
+        /// Places without a password are left out.
+        /// </summary>
+        public List<Place> RankPlaces(ICollection<string> visibleBssids, string alreadyTriedId = null)
         {
             var ranked = new List<KeyValuePair<Place, int>>();
             foreach (var p in Places)
             {
                 if (!p.HasPassword) continue;
-                int hits = 0;
-                if (p.Bssids != null && visibleBssids != null)
-                    foreach (var b in p.Bssids) if (visibleBssids.Contains(b)) hits++;
-                ranked.Add(new KeyValuePair<Place, int>(p, hits));
+                ranked.Add(new KeyValuePair<Place, int>(p, Score(p, visibleBssids)));
             }
             ranked.Sort((a, b) =>
             {
                 int c = b.Value.CompareTo(a.Value);
                 if (c != 0) return c;
+                bool aTried = a.Key.Id == alreadyTriedId, bTried = b.Key.Id == alreadyTriedId;
+                if (aTried != bTried) return aTried ? 1 : -1;
                 return string.CompareOrdinal(b.Key.LastUsedUtc ?? "", a.Key.LastUsedUtc ?? "");
             });
             var result = new List<Place>();
             foreach (var kv in ranked) result.Add(kv.Key);
             return result;
+        }
+
+        /// <summary>
+        /// While connected at a place: add newly seen access points of the school network that no other place
+        /// has claimed (walking around a school reveals more of its access points).
+        /// Returns true if something was added.
+        /// </summary>
+        public bool LearnUnclaimed(Place place, IEnumerable<string> bssids)
+        {
+            var add = new List<string>();
+            foreach (var b in bssids)
+            {
+                if (string.IsNullOrEmpty(b) || add.Contains(b)) continue;
+                if (place.Bssids != null && place.Bssids.Contains(b)) continue;
+                bool claimed = false;
+                foreach (var other in Places)
+                    if (other != place && other.Bssids != null && other.Bssids.Contains(b)) { claimed = true; break; }
+                if (!claimed) add.Add(b);
+            }
+            if (add.Count == 0) return false;
+            Learn(place, add);
+            return true;
         }
 
         /// <summary>Remember access points for a place; an access point belongs to one place only.</summary>

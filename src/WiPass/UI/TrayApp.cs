@@ -46,6 +46,8 @@ namespace WiPass.UI
         private DateTime? windowsConnectingSince;
         private DateTime? lastFailureAt;
         private string lastFailureText, lastFailureSub;
+        private string lastWhy;
+        private DateTime lastScanAt = DateTime.MinValue, lastLearnAt = DateTime.MinValue;
         private string connectedPlaceId;
         private bool? hotspotOn;
         private bool locationWarned;
@@ -169,6 +171,8 @@ namespace WiPass.UI
             {
                 Log.Info("절전 모드에서 깨어남");
                 autoRetryAfter = DateTime.MinValue;
+                lastScanAt = DateTime.MinValue; // fresh scan at the new place
+                lastWhy = null;
                 EvaluateSoon(5000);
             });
         }
@@ -203,30 +207,47 @@ namespace WiPass.UI
                 if (cur != null && cur.State == WlanNative.STATE_CONNECTED)
                 {
                     windowsConnectingSince = null;
-                    if (IsSchool(cur)) OnSchoolConnected(cur);
+                    if (IsSchool(cur)) { Why(null); OnSchoolConnected(itf, cur); }
+                    else Why("다른 와이파이(" + cur.Ssid + ")에 연결돼 있어 그대로 둠");
                     return; // connected somewhere else (home, phone...): leave it alone
                 }
 
-                if (!settings.AutoSwitch) return;
-
-                // Give Windows a chance to finish its own connection attempt first.
-                if (cur != null && (cur.State == STATE_ASSOCIATING || cur.State == STATE_DISCOVERING || cur.State == STATE_AUTHENTICATING))
-                {
-                    if (windowsConnectingSince == null) windowsConnectingSince = DateTime.UtcNow;
-                    if (DateTime.UtcNow - windowsConnectingSince.Value < WindowsConnectingGrace) return;
-                }
-                else windowsConnectingSince = null;
-
-                if (DateTime.UtcNow < autoRetryAfter) return;
+                if (!settings.AutoSwitch) { Why("자동 전환 꺼짐"); return; }
+                if (DateTime.UtcNow < autoRetryAfter) { Why("자동 전환 실패 후 대기 중"); return; }
 
                 List<string> visible;
                 try { visible = wifi.GetBssids(itf.Id, settings.Ssid); }
-                catch (LocationDeniedException) { WarnLocation(); return; }
-                if (visible.Count == 0) return; // not at any of the places
+                catch (LocationDeniedException) { Why("위치 권한이 꺼져 있음"); WarnLocation(); return; }
+                if (visible.Count == 0)
+                {
+                    // Not at any of the places — or Windows' list is old (e.g. just woke up): ask for a fresh scan.
+                    Why("학교 와이파이가 보이지 않음");
+                    ScanNow(itf);
+                    return;
+                }
 
-                List<Place> candidates = settings.RankPlaces(visible);
+                Place last = settings.FindPlace(settings.CurrentPlaceId);
+                bool windowsTrying = cur != null && (cur.State == STATE_ASSOCIATING || cur.State == STATE_DISCOVERING || cur.State == STATE_AUTHENTICATING);
+                if (windowsTrying)
+                {
+                    // Windows is connecting with the password of the place we were at last.
+                    // If the access points say we are somewhere else, that cannot work: switch right away.
+                    // Otherwise give Windows a moment (it is probably the same place).
+                    Place best = settings.RankPlaces(visible)[0];
+                    bool elsewhere = last != null && best != last && AppSettings.Score(best, visible) > 0 && AppSettings.Score(last, visible) == 0;
+                    if (!elsewhere)
+                    {
+                        if (windowsConnectingSince == null) windowsConnectingSince = DateTime.UtcNow;
+                        if (DateTime.UtcNow - windowsConnectingSince.Value < WindowsConnectingGrace) { Why("윈도우가 연결하는 중이라 잠시 기다림"); return; }
+                    }
+                    else Log.Info("윈도우가 " + last.Name + " 비밀번호로 연결 중이지만 공유기는 " + best.Name + " 것 → 바로 전환");
+                }
+                else windowsConnectingSince = null;
+
+                List<Place> candidates = settings.RankPlaces(visible, last != null ? last.Id : null);
                 if (candidates.Count == 0) return;
-                Log.Info("자동 전환 시작: 학교 와이파이 공유기 " + visible.Count + "개 보임, 첫 후보 " + candidates[0].Name);
+                Why(null);
+                Log.Info("자동 전환 시작: 학교 와이파이 공유기 " + visible.Count + "개 보임, 순서 " + string.Join(" → ", candidates.ConvertAll(p => p.Name + "(" + AppSettings.Score(p, visible) + ")").ToArray()));
                 StartSwitch(candidates, true);
             }
             catch (Exception ex)
@@ -235,13 +256,30 @@ namespace WiPass.UI
             }
         }
 
+        /// <summary>Logs why automatic switching is not acting, once per change (so the log explains "nothing happened").</summary>
+        private void Why(string reason)
+        {
+            if (reason == lastWhy) return;
+            lastWhy = reason;
+            if (reason != null) Log.Info("자동 전환 대기: " + reason);
+        }
+
+        /// <summary>Asks Windows for a fresh list of nearby networks (at most every 30 seconds).</summary>
+        private void ScanNow(WifiInterface itf)
+        {
+            if (DateTime.UtcNow - lastScanAt < TimeSpan.FromSeconds(30)) return;
+            lastScanAt = DateTime.UtcNow;
+            try { wifi.Scan(itf.Id); } catch { }
+        }
+
         /// <summary>Already connected to the school network: keep "which place" and the hotspot up to date.</summary>
-        private void OnSchoolConnected(CurrentConnection cur)
+        private void OnSchoolConnected(WifiInterface itf, CurrentConnection cur)
         {
             lastFailureAt = null;
             autoRetryAfter = DateTime.MinValue;
             bool changed = false;
             Place byAp = settings.FindPlaceByBssid(cur.Bssid);
+            Place here = byAp;
             if (byAp != null)
             {
                 if (settings.CurrentPlaceId != byAp.Id) { settings.CurrentPlaceId = byAp.Id; changed = true; }
@@ -249,12 +287,26 @@ namespace WiPass.UI
             else
             {
                 // Windows connected with the saved password, so this access point belongs to the current place.
-                Place current = settings.FindPlace(settings.CurrentPlaceId);
-                if (current != null && cur.Bssid != null)
+                here = settings.FindPlace(settings.CurrentPlaceId);
+                if (here != null && cur.Bssid != null)
                 {
-                    settings.Learn(current, new[] { cur.Bssid });
+                    settings.Learn(here, new[] { cur.Bssid });
                     changed = true;
                 }
+            }
+            // Walking around a school shows more of its access points: remember them too (every few minutes).
+            if (here != null && DateTime.UtcNow - lastLearnAt > TimeSpan.FromMinutes(3))
+            {
+                lastLearnAt = DateTime.UtcNow;
+                try
+                {
+                    if (settings.LearnUnclaimed(here, wifi.GetBssids(itf.Id, settings.Ssid)))
+                    {
+                        changed = true;
+                        Log.Info(here.Name + " 공유기 추가로 알아 둠 (모두 " + here.Bssids.Count + "개)");
+                    }
+                }
+                catch (LocationDeniedException) { }
             }
             if (changed) settings.Save();
             EnsureHotspot();
