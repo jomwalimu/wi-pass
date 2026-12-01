@@ -415,7 +415,7 @@ namespace WiPass.UI
 
             SwitchOutcome o = t.Result;
             if (o.NewTemplate != null) settings.ProfileTemplate = o.NewTemplate;
-            if (o.Cancelled) { settings.Save(); RefreshStatus(); return; }
+            if (o.Cancelled) { settings.Save(); RefreshStatus(); EvaluateSoon(3000); return; }
 
             if (o.Success != null)
             {

@@ -80,7 +80,8 @@ namespace WiPass.Wifi
             {
                 uint reason = 0;
                 string profile = null;
-                if ((data.NotificationCode == WlanNative.ACM_CONNECTION_COMPLETE || data.NotificationCode == WlanNative.ACM_CONNECTION_ATTEMPT_FAIL)
+                if ((data.NotificationCode == WlanNative.ACM_CONNECTION_COMPLETE || data.NotificationCode == WlanNative.ACM_CONNECTION_ATTEMPT_FAIL ||
+                     data.NotificationCode == WlanNative.ACM_CONNECTION_START)
                     && data.pData != IntPtr.Zero && data.dwDataSize >= 564)
                 {
                     // WLAN_CONNECTION_NOTIFICATION_DATA: mode(4) profileName WCHAR[256](512) ssid(36) bssType(4) security(4) reasonCode

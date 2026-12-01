@@ -139,11 +139,43 @@ namespace WiPass.UI
             for (int i = 0; i < buttons.Length; i++) list[i + 1] = buttons[i].Action;
             Remember(id, list, toast);
 
-            EventInfo activated = toastType.GetEvent("Activated");
-            MethodInfo handler = typeof(Notifier).GetMethod("OnActivated", BindingFlags.NonPublic | BindingFlags.Instance);
-            activated.AddEventHandler(toast, Delegate.CreateDelegate(activated.EventHandlerType, this, handler));
+            AttachActivated(toast);
 
             notifier.GetType().GetMethod("Show", new[] { toastType }).Invoke(notifier, new[] { toast });
+        }
+
+        private bool attachWarned;
+
+        /// <summary>
+        /// Subscribes to the toast's Activated event (clicks while WiPass runs). WinRT events cannot be added
+        /// with EventInfo.AddEventHandler on .NET Framework, so this goes through WindowsRuntimeMarshal.
+        /// A failure here only loses the in-process click; the toast is still shown, and a click that Windows
+        /// delivers as a new launch is handed over by SingleInstance.
+        /// </summary>
+        private void AttachActivated(object toast)
+        {
+            try
+            {
+                EventInfo activated = toastType.GetEvent("Activated");
+                Type handlerType = activated.EventHandlerType;
+                MethodInfo onActivated = typeof(Notifier).GetMethod("OnActivated", BindingFlags.NonPublic | BindingFlags.Instance);
+                Delegate handler = Delegate.CreateDelegate(handlerType, this, onActivated);
+
+                Type tokenType = Type.GetType("System.Runtime.InteropServices.WindowsRuntime.EventRegistrationToken", true);
+                Type marshal = Type.GetType("System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeMarshal", true);
+                Type addType = typeof(Func<,>).MakeGenericType(handlerType, tokenType);
+                Type removeType = typeof(Action<>).MakeGenericType(tokenType);
+                Delegate add = Delegate.CreateDelegate(addType, toast, activated.GetAddMethod());
+                Delegate remove = Delegate.CreateDelegate(removeType, toast, activated.GetRemoveMethod());
+                MethodInfo addHandler = null;
+                foreach (MethodInfo m in marshal.GetMethods(BindingFlags.Public | BindingFlags.Static))
+                    if (m.Name == "AddEventHandler" && m.IsGenericMethodDefinition) { addHandler = m; break; }
+                addHandler.MakeGenericMethod(handlerType).Invoke(null, new object[] { add, remove, handler });
+            }
+            catch (Exception ex)
+            {
+                if (!attachWarned) { attachWarned = true; Log.Warn("알림 클릭 연결 실패(알림은 그대로 표시): " + Inner(ex).Message); }
+            }
         }
 
         private void Remember(string id, Action[] list, object toast)

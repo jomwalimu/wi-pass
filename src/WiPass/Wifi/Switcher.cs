@@ -21,7 +21,7 @@ namespace WiPass.Wifi
         public string NewTemplate;
         public List<string> SeenBssids = new List<string>();
         public bool LocationDenied;
-        /// <summary>Stopped because the user picked another place meanwhile.</summary>
+        /// <summary>Stopped because the user picked another place meanwhile, or the PC slept during the attempt.</summary>
         public bool Cancelled;
     }
 
@@ -41,6 +41,8 @@ namespace WiPass.Wifi
         private static readonly TimeSpan QuietGap = TimeSpan.FromSeconds(3);
         private static readonly TimeSpan MinAttemptAge = TimeSpan.FromSeconds(1.5);
         private static readonly TimeSpan DisconnectWait = TimeSpan.FromSeconds(5);
+        private static readonly TimeSpan StaleReportWait = TimeSpan.FromMilliseconds(800);
+        private static readonly TimeSpan StaleReportWindow = TimeSpan.FromSeconds(1.5);
         private const int IF_DISCONNECTING = 3, IF_DISCONNECTED = 4, IF_ASSOCIATING = 5, IF_DISCOVERING = 6, IF_AUTHENTICATING = 7;
         private static DateTime quietUntilUtc = DateTime.MinValue;
         private readonly WifiService wifi;
@@ -161,6 +163,11 @@ namespace WiPass.Wifi
             }
             Log.Info("새 설정 등록 완료");
 
+            // Deleting the old setting cancels whatever Windows was doing with it, and Windows reports that
+            // (and its own failed attempt with the previous place's password) a moment later. Let those
+            // reports pass before connecting, so they are not mistaken for this attempt's result.
+            if (cancel.WaitHandle.WaitOne(StaleReportWait)) return Cancelled(res, req, null, DateTime.MinValue);
+
             // 6. Connect and wait for Windows to report the result.
             //    A wrong password makes Windows retry for a long time before it gives up,
             //    so the first security (password) failure ends the wait right away.
@@ -169,12 +176,23 @@ namespace WiPass.Wifi
             int failCount = 0;
             DateTime started = DateTime.UtcNow;
             MarkQuiet();
+            bool connectSent = false, ours = false;
+            int ignored = 0;
             using (var done = new ManualResetEventSlim(false))
             {
                 Action<Guid, uint, uint, string> handler = (ig, code, rc, profile) =>
                 {
                     if (ig != g) return;
                     if (profile != null && profile != req.Ssid) return;
+                    if (code == WlanNative.ACM_CONNECTION_START)
+                    {
+                        if (connectSent) ours = true;
+                        return;
+                    }
+                    if (code != WlanNative.ACM_CONNECTION_ATTEMPT_FAIL && code != WlanNative.ACM_CONNECTION_COMPLETE) return;
+                    // Only results of the connection we started count. Reports that arrive before Windows
+                    // announced our connection (and within the first moment) belong to an earlier attempt.
+                    if (!ours && DateTime.UtcNow - started < StaleReportWindow) { ignored++; return; }
                     if (code == WlanNative.ACM_CONNECTION_ATTEMPT_FAIL)
                     {
                         lastFailReason = rc;
@@ -193,6 +211,8 @@ namespace WiPass.Wifi
                 wifi.AcmNotification += handler;
                 try
                 {
+                    started = DateTime.UtcNow;
+                    connectSent = true;
                     int cr = wifi.Connect(g, req.Ssid);
                     if (cr != 0) return Fail(res, "접속 요청을 보내지 못했습니다. " + WifiService.ErrorText(cr));
                     try { done.Wait(ConnectTimeout, cancel); }
@@ -202,6 +222,16 @@ namespace WiPass.Wifi
             }
             if (cancel.IsCancellationRequested) return Cancelled(res, req, g, started);
             MarkQuiet();
+            if (ignored > 0) Log.Info("이전 연결 시도의 결과 " + ignored + "건은 무시함");
+            if (DateTime.UtcNow - started > ConnectTimeout + TimeSpan.FromSeconds(15))
+            {
+                // The wait took far longer than it can: the PC was asleep. The result says nothing about this place.
+                Log.Info("연결을 기다리는 동안 절전 모드였음: " + req.PlaceName + " 시도 중단");
+                try { wifi.Disconnect(g); } catch { }
+                res.Cancelled = true;
+                res.Message = "절전으로 중단";
+                return res;
+            }
 
             CurrentConnection cur = wifi.GetCurrent(g);
             bool connected = cur != null && cur.State == WlanNative.STATE_CONNECTED && cur.ProfileName == req.Ssid;
